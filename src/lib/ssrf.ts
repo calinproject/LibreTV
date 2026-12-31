@@ -1,10 +1,24 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { LookupAddress } from 'node:dns';
-import { BlockList } from 'node:net';
 import { lookup as callbackLookup } from 'node:dns';
 import dns from 'node:dns/promises';
-import { Agent, buildConnector, fetch as undiciFetch, ProxyAgent } from 'undici';
-import type { Dispatcher } from 'undici';
+import type { Agent, buildConnector as BuildConnector, Dispatcher } from 'undici';
+import { isCloudflareWorkers } from './runtime';
+
+type UndiciModule = typeof import('undici');
+let cachedUndici: UndiciModule | null = null;
+
+/**
+ * 惰性加载 undici：仅在 Node.js / Docker 环境使用连接级 SSRF Agent 与 ProxyAgent；
+ * Cloudflare Workers（workerd）下不引入 undici，出网直接走平台自带的 globalThis.fetch。
+ */
+function getUndici(): UndiciModule {
+  if (!cachedUndici) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    cachedUndici = require('undici') as UndiciModule;
+  }
+  return cachedUndici;
+}
 
 /** 去掉 URL.hostname 对 IPv6 附加的方括号（"[::1]" → "::1"） */
 function stripBrackets(host: string): string {
@@ -26,30 +40,95 @@ function toIPv4(ip: string): string | null {
   return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
 }
 
+/** 解析点分十进制 IPv4 为无符号 32 位整数，非法返回 null */
+function parseIPv4(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255 || (part.length > 1 && part.startsWith('0'))) return null;
+    value = ((value << 8) | n) >>> 0;
+  }
+  return value;
+}
+
 /**
- * 用 Node 内置 BlockList 做严谨 CIDR 匹配，避免手写前缀判断漏掉
- * 100.64–100.127（CGNAT）、0.0.0.0/8、fe80–febf（IPv6 链路本地）这类整段范围。
+ * 纯 JS CIDR 掩码表（替代 node:net BlockList，避免在 workerd 等精简运行时抛未实现异常）：
+ * 覆盖 100.64–100.127（CGNAT）、0.0.0.0/8、fe80–febf（IPv6 链路本地）等全部保留/私有网段。
  */
-const BLOCKED_NETWORKS = new BlockList();
-for (const [network, prefix, type] of [
-  ['0.0.0.0', 8, 'ipv4'],          // 当前网络
-  ['10.0.0.0', 8, 'ipv4'],         // 私有
-  ['100.64.0.0', 10, 'ipv4'],      // CGNAT（100.64–100.127）
-  ['127.0.0.0', 8, 'ipv4'],        // 回环
-  ['169.254.0.0', 16, 'ipv4'],     // 链路本地 / 云元数据
-  ['172.16.0.0', 12, 'ipv4'],      // 私有
-  ['192.0.0.0', 24, 'ipv4'],       // IETF 协议分配
-  ['192.168.0.0', 16, 'ipv4'],     // 私有
-  ['198.18.0.0', 15, 'ipv4'],      // 基准测试
-  ['224.0.0.0', 4, 'ipv4'],        // 组播
-  ['240.0.0.0', 4, 'ipv4'],        // 保留（含 255.255.255.255）
-  ['::', 128, 'ipv6'],             // 未指定
-  ['::1', 128, 'ipv6'],            // 回环
-  ['fc00::', 7, 'ipv6'],           // 唯一本地地址
-  ['fe80::', 10, 'ipv6'],          // 链路本地（fe80–febf）
-  ['ff00::', 8, 'ipv6'],           // 组播
-] as const) {
-  BLOCKED_NETWORKS.addSubnet(network, prefix, type);
+const BLOCKED_IPV4_SUBNETS: ReadonlyArray<readonly [number, number]> = [
+  [0x00000000, 0xff000000], // 0.0.0.0/8      当前网络
+  [0x0a000000, 0xff000000], // 10.0.0.0/8     私有
+  [0x64400000, 0xffc00000], // 100.64.0.0/10  CGNAT（100.64–100.127）
+  [0x7f000000, 0xff000000], // 127.0.0.0/8    回环
+  [0xa9fe0000, 0xffff0000], // 169.254.0.0/16 链路本地 / 云元数据
+  [0xac100000, 0xfff00000], // 172.16.0.0/12  私有
+  [0xc0000000, 0xffffff00], // 192.0.0.0/24   IETF 协议分配
+  [0xc0a80000, 0xffff0000], // 192.168.0.0/16 私有
+  [0xc6120000, 0xfffe0000], // 198.18.0.0/15  基准测试
+  [0xe0000000, 0xf0000000], // 224.0.0.0/4    组播
+  [0xf0000000, 0xf0000000], // 240.0.0.0/4    保留（含 255.255.255.255）
+];
+
+function isBlockedIPv4(ip: string): boolean {
+  const addr = parseIPv4(ip);
+  if (addr === null) return false;
+  for (const [network, mask] of BLOCKED_IPV4_SUBNETS) {
+    if (((addr & mask) >>> 0) === network) return true;
+  }
+  return false;
+}
+
+/** 解析 IPv6 为 8 个 16-bit 整数（支持 :: 压缩），非法返回 null */
+function parseIPv6Groups(ip: string): number[] | null {
+  const noZone = ip.split('%', 1)[0];
+  const halves = noZone.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIPv4(token);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const groups = parsePart(halves[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parsePart(halves[0]);
+  const right = parsePart(halves[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isBlockedIPv6(ip: string): boolean {
+  const groups = parseIPv6Groups(ip);
+  if (!groups) return false;
+  const allZeroPrefix = groups[0] === 0 && groups[1] === 0 && groups[2] === 0
+    && groups[3] === 0 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0;
+  if (allZeroPrefix && (groups[7] === 0 || groups[7] === 1)) return true; // ::/128, ::1/128
+  if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7  唯一本地地址
+  if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地（fe80–febf）
+  if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8  组播
+  return false;
 }
 
 function isBlockedIP(ip: string): boolean {
@@ -58,12 +137,12 @@ function isBlockedIP(ip: string): boolean {
     let normalized = ip;
     try {
       normalized = stripBrackets(new URL(`http://[${ip}]/`).hostname);
-    } catch { /* 非法 IPv6 仍交给 BlockList 判断 */ }
+    } catch { /* 非法 IPv6 仍交给纯 JS 解析判断 */ }
     const mapped = toIPv4(normalized);
-    if (mapped) return BLOCKED_NETWORKS.check(mapped, 'ipv4');
-    return BLOCKED_NETWORKS.check(normalized, 'ipv6');
+    if (mapped) return isBlockedIPv4(mapped);
+    return isBlockedIPv6(normalized);
   }
-  return BLOCKED_NETWORKS.check(ip, 'ipv4');
+  return isBlockedIPv4(ip);
 }
 
 /** 判断 IP 是否为私有/回环/链路本地/保留地址（SSRF 防护） */
@@ -91,6 +170,7 @@ export function isValidProxyUrl(urlString: string): boolean {
 
 /** DNS 解析后校验目标主机名是否解析到内网/保留地址 */
 export async function isBlockedByDNS(urlString: string): Promise<boolean> {
+  if (isCloudflareWorkers()) return false;
   try {
     const hostname = stripBrackets(new URL(urlString).hostname);
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
@@ -165,6 +245,10 @@ const ssrfStorage = new AsyncLocalStorage<SSRFProtectionContext>();
  * 4. 禁用连接保活：使用完毕即释放连接，不留复用窗口。
  */
 export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent {
+  if (isCloudflareWorkers()) {
+    throw new Error('createSSRFAgent is not supported in Cloudflare Workers');
+  }
+  const { Agent, buildConnector } = getUndici();
   const { allowPrivate = false } = options;
 
   function safeLookup(
@@ -210,7 +294,7 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
     lookup: safeLookup as unknown as (hostname: string, options: import('node:dns').LookupOptions, callback: (err: NodeJS.ErrnoException | null, address: string | import('node:dns').LookupAddress[], family?: number) => void) => void,
   });
 
-  function ssrfConnect(opts: buildConnector.Options, cb: buildConnector.Callback) {
+  function ssrfConnect(opts: BuildConnector.Options, cb: BuildConnector.Callback) {
     const cleanHost = stripBrackets(opts.hostname || '');
     if (!allowPrivate) {
       if (BLOCKED_HOSTNAMES.has(cleanHost.toLowerCase())) {
@@ -296,6 +380,10 @@ function requestTargetUrl(input: RequestInfo | URL): string {
 export function createUpstreamDispatcher(
   options: { allowPrivate?: boolean; url?: string } = {}
 ): Dispatcher {
+  if (isCloudflareWorkers()) {
+    throw new Error('createUpstreamDispatcher is not supported in Cloudflare Workers');
+  }
+  const { ProxyAgent } = getUndici();
   const proxyUrl = getUpstreamProxyUrl();
   if (proxyUrl) {
     let targetHost = '';
@@ -330,6 +418,7 @@ const GLOBAL_FETCH_WRAPPED = Symbol.for('libretv.ssrf.fetch.wrapped');
  * 用同一份 undici 的 fetch 之后，运行时内置 undici 怎么换代都影响不到这里。
  */
 export function installFetchSSRFProtection(): void {
+  if (isCloudflareWorkers()) return;
   const g = globalThis as unknown as Record<symbol, boolean>;
   if (g[GLOBAL_FETCH_WRAPPED]) return;
   g[GLOBAL_FETCH_WRAPPED] = true;
@@ -345,6 +434,7 @@ export function installFetchSSRFProtection(): void {
       return originalFetch(input, init);
     }
 
+    const { fetch: undiciFetch } = getUndici();
     // 在受保护作用域内，如果未提供专属 dispatcher，自动注入安全专用的 Agent
     const agent = createUpstreamDispatcher({
       allowPrivate: ctx.allowPrivate,
@@ -380,5 +470,8 @@ export function runWithSSRFProtection<T>(
   options: { allowPrivate?: boolean } = {},
   fn: () => Promise<T>
 ): Promise<T> {
+  if (isCloudflareWorkers()) {
+    return fn();
+  }
   return ssrfStorage.run({ active: true, allowPrivate: options.allowPrivate }, fn);
 }

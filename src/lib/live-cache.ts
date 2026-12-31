@@ -6,6 +6,8 @@
  * 这里独立实例 + 按字节数与条目数双重上限，超限逐出最旧条目。
  */
 
+import { isCloudflareWorkers } from './runtime';
+
 interface Entry {
   value: unknown;
   expiresAt: number;
@@ -13,8 +15,8 @@ interface Entry {
   bytes: number;
 }
 
-const MAX_ENTRIES = 10;
-const MAX_TOTAL_BYTES = 256 * 1024 * 1024; // 256MB
+const MAX_ENTRIES = isCloudflareWorkers() ? 4 : 10;
+const MAX_TOTAL_BYTES = isCloudflareWorkers() ? 32 * 1024 * 1024 : 256 * 1024 * 1024;
 
 const store = new Map<string, Entry>();
 

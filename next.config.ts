@@ -24,4 +24,8 @@ const nextConfig: NextConfig = {
   images: { unoptimized: true },
 };
 
+if (process.env.NODE_ENV === 'development') {
+  void import('@opennextjs/cloudflare').then((m) => m.initOpenNextCloudflareForDev());
+}
+
 export default nextConfig;

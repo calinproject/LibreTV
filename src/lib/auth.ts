@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isCloudflareWorkers } from './runtime';
 
 /**
  * 会话鉴权：httpOnly cookie + HMAC 签名。
@@ -84,6 +85,11 @@ const WINDOW_MS = 10 * 60 * 1000;
 
 export function checkRateLimit(ip: string): boolean {
   const now = Date.now();
+  if (attemptMap.size > 1000) {
+    for (const [k, v] of attemptMap) {
+      if (now > v.resetAt) attemptMap.delete(k);
+    }
+  }
   const entry = attemptMap.get(ip);
   if (!entry || now > entry.resetAt) {
     attemptMap.set(ip, { count: 1, resetAt: now + WINDOW_MS });
@@ -98,8 +104,8 @@ export function clearRateLimit(ip: string): void {
   attemptMap.delete(ip);
 }
 
-// 定期清理过期限流记录，避免长期运行下 Map 膨胀
-if (typeof setInterval === 'function') {
+// 定期清理过期限流记录，避免长期运行下 Map 膨胀（workerd 中跳过全局定时器，改由上方惰性清理兜底）
+if (!isCloudflareWorkers() && typeof setInterval === 'function') {
   const timer = setInterval(() => {
     const now = Date.now();
     for (const [ip, entry] of attemptMap) {

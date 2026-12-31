@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "main": ".open-next/worker.js",
+  "name": "libretv",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "services": [
+    {
+      // Self-reference service binding; service name must match the Worker name above
+      "binding": "WORKER_SELF_REFERENCE",
+      "service": "libretv"
+    }
+  ],
+  "vars": {
+    // 必填访问密码请勿明文提交到此文件，部署后使用 Secret 配置：
+    //   npx wrangler secret put PASSWORD
+    // 本地预览可使用临时 .dev.vars（已加入 .gitignore）：
+    //   PASSWORD=your-password
+    //
+    // 可选非敏感环境变量示例：
+    // "DEFAULT_RECOMMEND_SOURCE": "hot-list",
+    // "DEFAULT_IMAGE_MODE": "direct",
+    // "COOKIE_SECURE": "true",
+    // "REQUEST_TIMEOUT": "8000",
+    // "MAX_RETRIES": "1"
+  }
+}

@@ -34,13 +34,16 @@ export async function POST(req: Request) {
   clearRateLimit(ip);
   const { token, expiresAt } = signSession();
   const res = NextResponse.json({ success: true });
-  // Cookie Secure 策略：COOKIE_SECURE 环境变量显式覆盖；否则按 x-forwarded-proto 推导。
-  // 不能依赖 req.url——Next.js Route Handler 中它是内部转发地址，并非用户侧的原始协议。
+  // Cookie Secure 策略：COOKIE_SECURE 环境变量显式覆盖；否则优先按 x-forwarded-proto 推导，
+  // 缺失时回退 req.url 协议（Cloudflare Workers 上 req.url 即真实外部协议）。
+  const forwardedProto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
   const secure = process.env.COOKIE_SECURE === 'true'
     ? true
     : process.env.COOKIE_SECURE === 'false'
       ? false
-      : (req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ?? 'http') === 'https';
+      : forwardedProto
+        ? forwardedProto === 'https'
+        : req.url.startsWith('https://');
   res.cookies.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
