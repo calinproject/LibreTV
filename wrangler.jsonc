@@ -20,6 +20,8 @@
     }
   ],
   "vars": {
+    // 预置默认点播源（恢复自原版本内置公开采集站中当前可用的源）
+    "DEFAULT_SOURCES": "[{\"name\":\"电影天堂资源\",\"url\":\"http://caiji.dyttzyapi.com/api.php/provide/vod\",\"detail\":\"http://caiji.dyttzyapi.com\"},{\"name\":\"如意资源\",\"url\":\"https://cj.rycjapi.com/api.php/provide/vod\"},{\"name\":\"暴风资源\",\"url\":\"https://bfzyapi.com/api.php/provide/vod\"},{\"name\":\"非凡影视\",\"url\":\"http://ffzy5.tv/api.php/provide/vod\",\"detail\":\"http://ffzy5.tv\"},{\"name\":\"360资源\",\"url\":\"https://360zy.com/api.php/provide/vod\"},{\"name\":\"iqiyi资源\",\"url\":\"https://www.iqiyizyapi.com/api.php/provide/vod\"},{\"name\":\"极速资源\",\"url\":\"https://jszyapi.com/api.php/provide/vod\",\"detail\":\"https://jszyapi.com\"},{\"name\":\"魔都资源\",\"url\":\"https://www.mdzyapi.com/api.php/provide/vod\"},{\"name\":\"百度云资源\",\"url\":\"https://api.apibdzy.com/api.php/provide/vod\"},{\"name\":\"iKun资源\",\"url\":\"https://ikunzyapi.com/api.php/provide/vod\"}]"
     // 必填访问密码请勿明文提交到此文件，部署后使用 Secret 配置：
     //   npx wrangler secret put PASSWORD
     // 本地预览可使用临时 .dev.vars（已加入 .gitignore）：
